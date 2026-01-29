@@ -1,0 +1,437 @@
+// prisma/schema.prisma
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ========================================
+// MULTI-TENANT ROOT
+// ========================================
+
+model Customer {
+  id               String             @id @default(uuid())
+  name             String             // Cabinet name
+  email            String             @unique
+  phone            String
+  address          String?
+  specialty        MedicalSpecialty   // generalist, psychiatrist, etc.
+  subscriptionTier SubscriptionTier   @map("subscription_tier")
+  status           SubscriptionStatus
+  startDate        DateTime           @map("start_date")
+  endDate          DateTime?          @map("end_date")
+  maxUsers         Int                @map("max_users")
+  createdAt        DateTime           @default(now()) @map("created_at")
+  updatedAt        DateTime           @updatedAt @map("updated_at")
+
+  // Relations
+  users         User[]
+  patients      Patient[]
+  appointments  Appointment[]
+  consultations Consultation[]
+  ordonnances   Ordonnance[]
+  invoices      Invoice[]
+
+  @@map("customers")
+}
+
+enum MedicalSpecialty {
+  generalist
+  psychiatrist
+  dermatologist
+  pediatrician
+  cardiologist
+  gynecologist
+  ophthalmologist
+  dentist
+  other
+}
+
+enum SubscriptionTier {
+  basic
+  premium
+}
+
+enum SubscriptionStatus {
+  trial
+  active
+  suspended
+  cancelled
+  expired
+}
+
+// ========================================
+// USER MANAGEMENT
+// ========================================
+
+model User {
+  id         String   @id @default(uuid())
+  customerId String?  @map("customer_id")
+  email      String   @unique
+  password   String
+  firstName  String   @map("first_name")
+  lastName   String   @map("last_name")
+  phone      String?
+  role       UserRole
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  customer            Customer?      @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  appointmentsCreated Appointment[]  @relation("CreatedBy")
+  consultations       Consultation[] @relation("DoctorConsultations")
+  ordonnances         Ordonnance[]   @relation("DoctorOrdonnances")
+  invoicesCreated     Invoice[]      @relation("InvoiceCreatedBy")
+
+  @@index([customerId])
+  @@map("users")
+}
+
+enum UserRole {
+  super_admin
+  admin       // Doctor
+  secretary
+}
+
+// ========================================
+// PATIENT MODULE
+// ========================================
+
+model Patient {
+  id                   String        @id @default(uuid())
+  customerId           String        @map("customer_id")
+
+  // Personal Information
+  firstName            String        @map("first_name")
+  lastName             String        @map("last_name")
+  birthDate            DateTime      @map("birth_date")
+  gender               Gender
+  phone                String
+  email                String?
+  address              String?
+  city                 String?
+  postalCode           String?       @map("postal_code")
+
+  // Administrative
+  socialSecurityNumber String?       @map("social_security_number")
+  mutuelle             String?       // Health insurance name
+  mutuelleMemberNumber String?       @map("mutuelle_member_number")
+
+  // Medical (Doctor access only)
+  bloodType            BloodType?    @map("blood_type")
+  allergies            String?       @db.Text
+  antecedents          String?       @db.Text // Medical history
+  currentMedications   String?       @map("current_medications") @db.Text
+
+  // Status
+  status               PatientStatus @default(active)
+  notes                String?       @db.Text
+
+  createdAt            DateTime      @default(now()) @map("created_at")
+  updatedAt            DateTime      @updatedAt @map("updated_at")
+
+  // Relations
+  customer      Customer       @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  appointments  Appointment[]
+  consultations Consultation[]
+  ordonnances   Ordonnance[]
+  invoices      Invoice[]
+
+  @@unique([customerId, socialSecurityNumber])
+  @@index([customerId])
+  @@index([lastName, firstName])
+  @@map("patients")
+}
+
+enum Gender {
+  male
+  female
+  other
+}
+
+enum BloodType {
+  A_positive
+  A_negative
+  B_positive
+  B_negative
+  AB_positive
+  AB_negative
+  O_positive
+  O_negative
+}
+
+enum PatientStatus {
+  active
+  inactive
+  deceased
+}
+
+// ========================================
+// APPOINTMENT MODULE (RENDEZ-VOUS)
+// Scheduling only - no medical data
+// ========================================
+
+model Appointment {
+  id           String            @id @default(uuid())
+  customerId   String            @map("customer_id")
+  patientId    String            @map("patient_id")
+  createdById  String            @map("created_by_id")
+
+  // Scheduling
+  dateTime     DateTime          @map("date_time")
+  duration     Int               @default(30) // Minutes
+  type         AppointmentType
+
+  // Status
+  status       AppointmentStatus @default(scheduled)
+
+  // Details (pre-consultation)
+  reason       String?           // Reason for visit
+  notes        String?           @db.Text // Secretary notes
+
+  createdAt    DateTime          @default(now()) @map("created_at")
+  updatedAt    DateTime          @updatedAt @map("updated_at")
+
+  // Relations
+  customer     Customer      @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  patient      Patient       @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  createdBy    User          @relation("CreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  consultation Consultation? // One-to-one with consultation
+
+  @@index([customerId])
+  @@index([patientId])
+  @@index([dateTime])
+  @@index([status])
+  @@map("appointments")
+}
+
+enum AppointmentType {
+  consultation      // Standard consultation
+  follow_up         // Follow-up visit
+  emergency         // Urgent/Emergency
+  checkup           // Routine checkup
+  administrative    // Admin only (no doctor)
+}
+
+enum AppointmentStatus {
+  scheduled         // Initial state
+  confirmed         // Patient confirmed
+  in_waiting        // Patient arrived, waiting
+  in_progress       // Consultation ongoing
+  completed         // Consultation finished
+  cancelled         // Cancelled by patient/office
+  no_show           // Patient didn't show up
+}
+
+// ========================================
+// CONSULTATION MODULE (ACTE MÉDICAL)
+// The actual medical visit
+// ========================================
+
+model Consultation {
+  id             String    @id @default(uuid())
+  customerId     String    @map("customer_id")
+  appointmentId  String?   @unique @map("appointment_id") // Optional for walk-ins
+  patientId      String    @map("patient_id")
+  doctorId       String    @map("doctor_id")
+
+  // Timing
+  startedAt      DateTime  @default(now()) @map("started_at")
+  completedAt    DateTime? @map("completed_at")
+
+  // Chief Complaint
+  chiefComplaint String?   @map("chief_complaint") @db.Text // Motif principal
+
+  // Vital Signs
+  bloodPressureSystolic  Int?    @map("blood_pressure_systolic")  // mmHg
+  bloodPressureDiastolic Int?    @map("blood_pressure_diastolic") // mmHg
+  heartRate              Int?    @map("heart_rate")               // bpm
+  temperature            Decimal? @db.Decimal(4, 1)               // °C
+  weight                 Decimal? @db.Decimal(5, 2)               // kg
+  height                 Int?                                     // cm
+
+  // Clinical Notes
+  diagnosis      String?   @db.Text
+  notes          String?   @db.Text // Doctor's observations
+
+  // Follow-up
+  followUpDate   DateTime? @map("follow_up_date")
+  followUpNotes  String?   @map("follow_up_notes") @db.Text
+
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  // Relations
+  customer    Customer     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  appointment Appointment? @relation(fields: [appointmentId], references: [id], onDelete: SetNull)
+  patient     Patient      @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  doctor      User         @relation("DoctorConsultations", fields: [doctorId], references: [id], onDelete: SetNull)
+  ordonnances Ordonnance[]
+  invoice     Invoice?
+
+  @@index([customerId])
+  @@index([patientId])
+  @@index([doctorId])
+  @@index([startedAt])
+  @@map("consultations")
+}
+
+// ========================================
+// ORDONNANCE MODULE (PRESCRIPTION)
+// ========================================
+
+model Ordonnance {
+  id             String    @id @default(uuid())
+  customerId     String    @map("customer_id")
+  consultationId String    @map("consultation_id")
+  patientId      String    @map("patient_id")
+  doctorId       String    @map("doctor_id")
+
+  // Prescription Details
+  prescribedAt   DateTime  @default(now()) @map("prescribed_at")
+  validUntil     DateTime  @map("valid_until") // Usually 3 months
+
+  // Notes
+  notes          String?   @db.Text // General instructions
+
+  // Print tracking
+  printedAt      DateTime? @map("printed_at")
+
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  // Relations
+  customer     Customer          @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  consultation Consultation      @relation(fields: [consultationId], references: [id], onDelete: Cascade)
+  patient      Patient           @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  doctor       User              @relation("DoctorOrdonnances", fields: [doctorId], references: [id], onDelete: SetNull)
+  items        OrdonnanceItem[]
+
+  @@index([customerId])
+  @@index([consultationId])
+  @@index([patientId])
+  @@map("ordonnances")
+}
+
+model OrdonnanceItem {
+  id            String     @id @default(uuid())
+  ordonnanceId  String     @map("ordonnance_id")
+
+  // Medication
+  medication    String     // Drug name
+  dosage        String     // "500mg", "10ml"
+  frequency     String     // "3 fois par jour"
+  duration      String     // "7 jours", "1 mois"
+  quantity      Int?       // Number of boxes/units
+  instructions  String?    @db.Text // "À prendre pendant les repas"
+
+  // Order in prescription
+  sortOrder     Int        @default(0) @map("sort_order")
+
+  createdAt     DateTime   @default(now()) @map("created_at")
+
+  // Relations
+  ordonnance    Ordonnance @relation(fields: [ordonnanceId], references: [id], onDelete: Cascade)
+
+  @@index([ordonnanceId])
+  @@map("ordonnance_items")
+}
+
+// ========================================
+// BILLING MODULE (FACTURATION)
+// ========================================
+
+model Invoice {
+  id              String        @id @default(uuid())
+  customerId      String        @map("customer_id")
+  patientId       String        @map("patient_id")
+  consultationId  String?       @unique @map("consultation_id")
+  createdById     String        @map("created_by_id")
+
+  // Invoice Details
+  invoiceNumber   String        @map("invoice_number") // FAC-2026-001
+  invoiceDate     DateTime      @default(now()) @map("invoice_date")
+
+  // Amounts
+  amount          Decimal       @db.Decimal(10, 2) // Total amount
+  mutuelleAmount  Decimal?      @map("mutuelle_amount") @db.Decimal(10, 2)
+  patientAmount   Decimal       @map("patient_amount") @db.Decimal(10, 2)
+
+  // Payment
+  paymentStatus   PaymentStatus @default(pending) @map("payment_status")
+  paymentMethod   PaymentMethod? @map("payment_method")
+  paymentDate     DateTime?     @map("payment_date")
+
+  // Description
+  description     String?
+  notes           String?       @db.Text
+
+  createdAt       DateTime      @default(now()) @map("created_at")
+  updatedAt       DateTime      @updatedAt @map("updated_at")
+
+  // Relations
+  customer     Customer      @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  patient      Patient       @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  consultation Consultation? @relation(fields: [consultationId], references: [id], onDelete: SetNull)
+  createdBy    User          @relation("InvoiceCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  items        InvoiceItem[]
+
+  @@unique([customerId, invoiceNumber])
+  @@index([customerId])
+  @@index([patientId])
+  @@index([paymentStatus])
+  @@map("invoices")
+}
+
+model InvoiceItem {
+  id          String   @id @default(uuid())
+  invoiceId   String   @map("invoice_id")
+
+  // Item details
+  description String
+  quantity    Int      @default(1)
+  unitPrice   Decimal  @map("unit_price") @db.Decimal(10, 2)
+  total       Decimal  @db.Decimal(10, 2)
+
+  // Type of service
+  itemType    InvoiceItemType @default(consultation) @map("item_type")
+
+  // Order
+  sortOrder   Int      @default(0) @map("sort_order")
+
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  // Relations
+  invoice     Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([invoiceId])
+  @@map("invoice_items")
+}
+
+enum InvoiceItemType {
+  consultation
+  follow_up
+  procedure
+  certificate
+  other
+}
+
+enum PaymentStatus {
+  pending
+  paid
+  partial
+  cancelled
+  refunded
+}
+
+enum PaymentMethod {
+  cash
+  card
+  check
+  transfer
+  mutuelle
+}
